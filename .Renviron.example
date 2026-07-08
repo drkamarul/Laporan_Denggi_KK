@@ -1,0 +1,6 @@
+# Copy this file to ".Renviron" (same folder) and fill in your real values.
+# The .Renviron file is git-ignored and must NEVER be committed.
+# After editing, restart R so the variables are loaded.
+
+REDCAP_URL=https://redcapkk.usm.my/api/
+REDCAP_TOKEN=PASTE_YOUR_REDCAP_API_TOKEN_HERE
