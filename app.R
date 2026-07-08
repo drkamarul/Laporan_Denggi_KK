@@ -67,12 +67,18 @@ fetch_metadata <- function() {
 }
 
 # All records as character columns (predictable: dates = "yyyy-mm-dd",
-# checkboxes = "0"/"1"), guessing disabled.
+# checkboxes = "0"/"1"), guessing disabled. Uses a single API call
+# (oneshot) and raises a clear error if REDCap reports failure (e.g. a
+# 429 rate-limit) instead of silently returning an empty dashboard.
 fetch_records <- function() {
-  REDCapR::redcap_read(
+  res <- REDCapR::redcap_read_oneshot(
     redcap_uri = REDCAP_URL, token = REDCAP_TOKEN,
     guess_type = FALSE, verbose = FALSE
-  )$data %>% as_tibble()
+  )
+  if (!isTRUE(res$success)) {
+    stop("REDCap gagal memulangkan rekod. ", res$outcome_messages, call. = FALSE)
+  }
+  as_tibble(res$data)
 }
 
 # code -> label map for a categorical/checkbox field, parsed from the
@@ -110,9 +116,19 @@ symptom_long <- function(df, meta, field) {
 # ---------------------------------------------------------------------------
 # 4. Startup data pull
 # ---------------------------------------------------------------------------
+# Retry a REDCap call a few times to ride out transient rate-limits (429).
+with_retry <- function(fn, tries = 3, wait = 3) {
+  for (i in seq_len(tries)) {
+    out <- tryCatch(fn(), error = function(e) e)
+    if (!inherits(out, "error")) return(out)
+    if (i < tries) { message("REDCap retry ", i, ": ", conditionMessage(out)); Sys.sleep(wait) }
+    else stop(out)
+  }
+}
+
 message("Connecting to REDCap: ", REDCAP_URL)
-META         <- fetch_metadata()
-initial_recs <- fetch_records()
+META         <- with_retry(fetch_metadata)
+initial_recs <- with_retry(fetch_records)
 message("Loaded ", nrow(initial_recs), " records, ", nrow(META), " fields.")
 
 # Nice labels for the symptom-group titles
@@ -130,7 +146,7 @@ theme <- bs_theme(
   heading_font = font_google("Source Sans Pro")
 )
 
-ui <- page_sidebar(
+ui <- page_navbar(
   title = "Dashboard Denggi KK USM",
   theme = theme,
   fillable = TRUE,
@@ -157,32 +173,78 @@ ui <- page_sidebar(
     div(class = "text-muted small mt-2", textOutput("last_sync"))
   ),
 
-  # KPI row
-  layout_columns(
-    fill = FALSE,
-    col_widths = c(4, 4, 4),
-    value_box("Jumlah Kes (ditapis)", textOutput("kpi_total"),
-              showcase = icon("virus"), theme = "primary"),
-    value_box("Julat Tarikh", textOutput("kpi_range"),
-              showcase = icon("calendar-days"), theme = "secondary"),
-    value_box("Gejala Terbanyak", textOutput("kpi_top"),
-              showcase = icon("notes-medical"), theme = "info")
+  # ---- Tab 1: Overview ----------------------------------------------------
+  nav_panel(
+    title = "Ringkasan",
+    icon  = icon("chart-column"),
+
+    layout_columns(
+      fill = FALSE,
+      col_widths = c(4, 4, 4),
+      value_box("Jumlah Kes (ditapis)", textOutput("kpi_total"),
+                showcase = icon("virus"), theme = "primary"),
+      value_box("Julat Tarikh", textOutput("kpi_range"),
+                showcase = icon("calendar-days"), theme = "secondary"),
+      value_box("Gejala Terbanyak", textOutput("kpi_top"),
+                showcase = icon("notes-medical"), theme = "info")
+    ),
+
+    layout_columns(
+      col_widths = c(6, 6),
+      row_heights = "440px",
+
+      card(
+        full_screen = TRUE,
+        card_header(textOutput("chart_title", inline = TRUE)),
+        card_body(plotOutput("symptom_plot"))
+      ),
+      card(
+        full_screen = TRUE,
+        card_header("Senarai Kes"),
+        card_body(DT::DTOutput("case_table"))
+      )
+    )
   ),
 
-  layout_columns(
-    col_widths = c(6, 6),
-    row_heights = "420px",
+  # ---- Tab 2: Epidemic curve ---------------------------------------------
+  nav_panel(
+    title = "Trend Wabak",
+    icon  = icon("chart-line"),
+
+    layout_columns(
+      fill = FALSE,
+      col_widths = c(4, 4, 4),
+      value_box("Jumlah Kes (ditapis)", textOutput("epi_kpi_total"),
+                showcase = icon("virus"), theme = "primary"),
+      value_box("Puncak Kes", textOutput("epi_kpi_peak"),
+                showcase = icon("arrow-trend-up"), theme = "secondary"),
+      value_box("Purata / Tempoh", textOutput("epi_kpi_mean"),
+                showcase = icon("wave-square"), theme = "info")
+    ),
 
     card(
       full_screen = TRUE,
-      card_header(textOutput("chart_title", inline = TRUE)),
-      card_body(plotOutput("symptom_plot"))
-    ),
-    card(
-      full_screen = TRUE,
-      card_header("Senarai Kes"),
-      card_body(DT::DTOutput("case_table"))
+      card_header(
+        class = "d-flex justify-content-between align-items-center",
+        span("Lengkung Wabak (Epidemic Curve)"),
+        div(
+          class = "ms-auto",
+          selectInput("epi_unit", NULL,
+                      choices = c("Harian" = "day", "Mingguan" = "week",
+                                  "Bulanan" = "month"),
+                      selected = "week", width = "140px")
+        )
+      ),
+      card_body(plotOutput("epi_curve"))
     )
+  ),
+
+  # ---- About --------------------------------------------------------------
+  nav_spacer(),
+  nav_item(
+    tags$a(icon("github"), "Repo",
+           href = "https://github.com/drkamarul/Laporan_Denggi_KK",
+           target = "_blank")
   )
 )
 
@@ -305,6 +367,62 @@ server <- function(input, output, session) {
                      language = list(search = "Cari:", emptyTable = "Tiada data")),
       class = "compact stripe hover"
     )
+  })
+
+  # -- Epidemic curve (Tab 2) ----------------------------------------------
+  # Aggregate filtered cases into a complete time series over the chosen
+  # date field, by day / epidemiological week (Mon-start) / month.
+  epi_series <- reactive({
+    fld <- input$date_field
+    df  <- filtered()
+    unit <- input$epi_unit %||% "week"
+
+    d <- suppressWarnings(as.Date(as.character(df[[fld]])))
+    d <- d[!is.na(d)]
+    validate(need(length(d) > 0, "Tiada tarikh sah untuk penapis semasa."))
+
+    period <- lubridate::floor_date(d, unit = unit, week_start = 1)
+    counts <- tibble(period = period) %>% count(period, name = "n")
+
+    # Fill gaps so the curve has no missing periods
+    step <- switch(unit, day = "1 day", week = "1 week", month = "1 month")
+    full <- tibble(period = seq(min(counts$period), max(counts$period), by = step))
+    full %>% left_join(counts, by = "period") %>% mutate(n = coalesce(n, 0L))
+  })
+
+  unit_label <- function(u) switch(u, day = "Hari", week = "Minggu Epid", month = "Bulan")
+
+  output$epi_kpi_total <- renderText(scales::comma(nrow(filtered())))
+
+  output$epi_kpi_peak <- renderText({
+    s <- epi_series(); top <- s %>% slice_max(n, n = 1, with_ties = FALSE)
+    fmt <- switch(input$epi_unit %||% "week", day = "%d/%m/%y",
+                  week = "%d/%m/%y", month = "%b %Y")
+    paste0(top$n, " kes (", format(top$period, fmt), ")")
+  })
+
+  output$epi_kpi_mean <- renderText({
+    s <- epi_series()
+    paste0(round(mean(s$n), 1), " / ", unit_label(input$epi_unit %||% "week"))
+  })
+
+  output$epi_curve <- renderPlot({
+    s    <- epi_series()
+    unit <- input$epi_unit %||% "week"
+    date_lab <- names(DATE_FIELDS)[DATE_FIELDS == input$date_field]
+    brk <- switch(unit, day = "1 week", week = "1 week", month = "1 month")
+    fmt <- switch(unit, day = "%d/%m", week = "%d/%m", month = "%b %y")
+
+    ggplot(s, aes(x = period, y = n)) +
+      geom_col(fill = "#0072B2", width = switch(unit, day = 0.8, week = 5, month = 20)) +
+      scale_x_date(date_breaks = brk, date_labels = fmt) +
+      scale_y_continuous(breaks = scales::breaks_pretty(),
+                         expand = expansion(mult = c(0, 0.08))) +
+      labs(x = paste0("Tempoh (", unit_label(unit), ") — ", date_lab),
+           y = "Bilangan kes") +
+      theme_minimal(base_size = 14) +
+      theme(panel.grid.minor = element_blank(),
+            axis.text.x = element_text(angle = 45, hjust = 1))
   })
 }
 
